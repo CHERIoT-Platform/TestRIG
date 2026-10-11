@@ -19,6 +19,10 @@ Inputs, intermediates, and outputs all land in `./two_phase_output/`.
 > [`README.orig.md`](./README.orig.md).
 > RVFI-DII protocol notes are in [`RVFI-DII.md`](./RVFI-DII.md).
 
+For the end-to-end flow starting at `run_sim.sh`, including normal Phase 1,
+`--phase1_no_sail`, script inputs/outputs, and Kudu RVFI comparison, see
+[`SIMULATION_FLOW.md`](./SIMULATION_FLOW.md).
+
 ---
 
 ## Run with Docker (recommended)

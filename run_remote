@@ -43,6 +43,8 @@ fi
 RUN_COUNT="${POSITIONAL_ARGS[0]:-1000}"
 HOST="${POSITIONAL_ARGS[1]:-gem-cl03-fe-328.svceng.com}"
 REMOTE_VCS_TARGET="kunyanliu@${HOST}"
+REMOTE_SSH_EXECUTABLE="/mnt/c/Windows/System32/OpenSSH/ssh.exe"
+REMOTE_COMPILE_COMMAND="zsh -lic 'cd ~/riscdev/super/sim/run_dii && source ./load_module_vcs && submit -i ./vcscomp -cov -dii -nowave'"
 OUTPUT_PATTERN="PASS|STOP|building|verilog|run"
 
 if [[ "$HOST" =~ [@[:space:]] ]]; then
@@ -64,9 +66,12 @@ run_remote() {
   fi
 }
 
+echo "Compiling the remote VCS simulator on ${REMOTE_VCS_TARGET} ..."
+"$REMOTE_SSH_EXECUTABLE" -tt "$REMOTE_VCS_TARGET" "$REMOTE_COMPILE_COMMAND"
+
 run_remote --phase1_no_sail --case_cnt 10 \
   --phase1_instr_count 3000 --phase2_instr_count 10000
-run_remote
+run_remote --case_cnt 10
 run_remote --test caparith --case_cnt 10 --phase1_instr_count 20000
 run_remote --test caprevoke --case_cnt 10 --phase1_instr_count 10000
 run_remote -rv32 --test rv32mem --case_cnt 10 --phase1_instr_count 10000
