@@ -6,6 +6,8 @@ usage() {
   echo "Usage: $0 [-rv32] [--phase1_instr_count N] [--phase2_instr_count N]"
   echo "          [--phase1_no_sail]"
   echo "          [--remote_vcs USERNAME@HOST]"
+  echo "          [--docker]"
+  echo "          [--vcs [--cov] [--cov-dir DIR]]"
   echo "          [--test TEST_NAME] [--case_cnt N] [N]"
   echo "  -rv32                  Build and run in RV32 mode"
   echo "  --phase1_instr_count N Phase-1 generated instruction count (default: 1000)"
@@ -15,18 +17,28 @@ usage() {
   echo "                         using the strrandom template"
   echo "  --remote_vcs USERNAME@HOST"
   echo "                         Run Verilog simulation remotely with VCS"
+  echo "  --docker              Run generation and Sail in Docker instead of locally"
+  echo "                         Local tools: \${CHERIOT_TOOLS:-~/riscdev/cheriot_tools}"
+  echo "  --vcs                 Use local VCS in cheriot-kudu/sim/run_dii"
+  echo "  --cov                 Enable accumulative SystemVerilog/code coverage (VCS)"
+  echo "  --cov-dir DIR         Persistent VCS database (default: run_dii/cov_testrig.vdb)"
   echo "  --test TEST_NAME       TestRIG template/test name (default: caprandom)"
   echo "  --case_cnt N           Number of test cases per wrapper run"
   echo "  N                      Number of wrapper runs (default: 1000)"
 }
 
 N=1000
+ORIGINAL_ARGS=("$@")
 N_SET=0
 RV32=0
 PHASE1_INSTR_COUNT=1000
 PHASE2_INSTR_COUNT=""
 PHASE1_NO_SAIL=0
 REMOTE_VCS_TARGET=""
+USE_DOCKER=0
+USE_VCS=0
+ENABLE_COV=0
+COV_DIR=""
 TEST_NAME="caprandom"
 TEST_NAME_SET=0
 CASE_CNT=""
@@ -54,6 +66,23 @@ while [ "$#" -gt 0 ]; do
     --remote_vcs|--remote-vcs)
       [ "$#" -ge 2 ] || { echo "ERROR: $1 requires USERNAME@HOST" >&2; usage >&2; exit 2; }
       REMOTE_VCS_TARGET="$2"
+      shift 2
+      ;;
+    --docker)
+      USE_DOCKER=1
+      shift
+      ;;
+    --vcs)
+      USE_VCS=1
+      shift
+      ;;
+    --cov)
+      ENABLE_COV=1
+      shift
+      ;;
+    --cov-dir)
+      [ "$#" -ge 2 ] || { echo "ERROR: $1 requires a value" >&2; exit 2; }
+      COV_DIR="$2"
       shift 2
       ;;
     --test)
@@ -88,6 +117,19 @@ while [ "$#" -gt 0 ]; do
       ;;
   esac
 done
+
+if [ "$USE_VCS" -eq 1 ] && [ -n "$REMOTE_VCS_TARGET" ]; then
+  echo "ERROR: --vcs and --remote_vcs are mutually exclusive" >&2
+  exit 2
+fi
+if [ "$ENABLE_COV" -eq 1 ] && [ "$USE_VCS" -eq 0 ]; then
+  echo "ERROR: --cov requires --vcs" >&2
+  exit 2
+fi
+if [ -n "$COV_DIR" ] && [ "$ENABLE_COV" -eq 0 ]; then
+  echo "ERROR: --cov-dir requires --cov" >&2
+  exit 2
+fi
 
 if [ "$PHASE1_NO_SAIL" -eq 1 ]; then
   if [ "$RV32" -eq 1 ]; then
@@ -166,9 +208,38 @@ fi
 
 TOTAL_RUNS="${N}"
 
+if [ "$USE_VCS" -eq 1 ] &&
+   [ -z "${LSB_JOBID:-}${VOV_JOBID:-}" ]; then
+  trap - EXIT
+  exec submit -i bash "$0" "${ORIGINAL_ARGS[@]}"
+fi
+
+if [ "$USE_DOCKER" -eq 0 ]; then
+  tools_activate="${CHERIOT_TOOLS:-$HOME/riscdev/cheriot_tools}/activate.sh"
+  if [ ! -r "$tools_activate" ]; then
+    echo "ERROR: local tool activation script not found: $tools_activate" >&2
+    echo "Set CHERIOT_TOOLS to your tool installation or use --docker." >&2
+    exit 1
+  fi
+  # shellcheck source=/dev/null
+  source "$tools_activate" || exit $?
+fi
+
 echo "Test name: ${TEST_NAME}"
 if [ -n "$REMOTE_VCS_TARGET" ]; then
   echo "===== using remote VCS simulation ====="
+elif [ "$USE_VCS" -eq 1 ]; then
+  echo "===== building VCS model ====="
+  VCS_ARGS=(--vcs --compile-only)
+  if [ "$ENABLE_COV" -eq 1 ]; then
+    VCS_ARGS+=(--cov)
+  fi
+  python3 utils/scripts/run_cheriot_kudu_rvfi.py "${VCS_ARGS[@]}"
+  build_rc=$?
+  if [ "$build_rc" -ne 0 ]; then
+    echo "ERROR: VCS build failed with code $build_rc" >&2
+    exit "$build_rc"
+  fi
 else
   echo "===== building Verilator model ====="
   (
@@ -185,6 +256,18 @@ else
 fi
 
 RUNNER_ARGS=()
+if [ "$USE_VCS" -eq 1 ]; then
+  RUNNER_ARGS+=(--vcs)
+fi
+if [ "$ENABLE_COV" -eq 1 ]; then
+  RUNNER_ARGS+=(--cov)
+fi
+if [ -n "$COV_DIR" ]; then
+  RUNNER_ARGS+=(--cov-dir "$COV_DIR")
+fi
+if [ "$USE_DOCKER" -eq 1 ]; then
+  RUNNER_ARGS+=(--docker)
+fi
 if [ "$RV32" -eq 1 ]; then
   RUNNER_ARGS+=(--sail-mode rv32)
 fi
@@ -216,10 +299,10 @@ for ((i = 1; i <= N; i++)); do
   # Count Verilog simulation cases from the wrapper output.
   # Expected line format:
   #   Running verilog simulation for trace_001
-  run_verilog_cases="$(grep -c 'Vtb_kudu_top\s*+TEST=' "$tmp_log" || true)"
+  run_verilog_cases="$(grep -Ec '(Vtb_kudu_top|simv)[[:space:]]+\+TEST=' "$tmp_log" || true)"
   VERILOG_SIM_CASES=$((VERILOG_SIM_CASES + run_verilog_cases))
 
-  last_case_line="$(grep 'Vtb_kudu_top\s*+TEST=' "$tmp_log" | tail -n 1 || true)"
+  last_case_line="$(grep -E '(Vtb_kudu_top|simv)[[:space:]]+\+TEST=' "$tmp_log" | tail -n 1 || true)"
   if [ -n "$last_case_line" ]; then
     LAST_VERILOG_CASE="${last_case_line#Running verilog simulation for }"
   fi

@@ -313,6 +313,9 @@ allTests = [
            , ("random",     "Random Template",                                        const True,                               randomTest)
            , ("rv32mem",    "RV32 Random Load/Store Template",                        andPs [has_xlen_32, has_m, has_a, not . has_cheri], randomLoadStoreTest)
            , ("caprevoke",   "Xcheri Extension Capability revoke Verification",    has_cheri,                                randomCHERIRevokeTest)
+           , ("capauth",    "CHERIoT Capability Load/Store Authority Template",       has_cheri,                                randomCapAuthTest)
+           , ("capjump",    "CHERIoT Capability Jump/Sentry Template",                has_cheri,                                randomCapJumpTest)
+           , ("ctxmix",     "CHERIoT Pipeline-Context Jump/LSU/Trap Mix Template",    has_cheri,                                randomCtxMixTest)
            ]
   where andPs = foldl (\k p x -> p x && k x) (const True)
 

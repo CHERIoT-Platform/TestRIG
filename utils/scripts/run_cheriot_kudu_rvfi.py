@@ -1,15 +1,20 @@
 #!/usr/bin/env python3
 """
-Run TestRIG, prepare CHERIoT-Kudu simulation inputs, run Verilator simulations,
+Run TestRIG, prepare CHERIoT-Kudu simulation inputs, run RTL simulations,
 and compare Kudu RVFI traces against Sail/TestRIG phase-2 RVFI traces.
 
 Expected to be run from the TestRIG repository root, or use --root.
+Uses local tools from $CHERIOT_TOOLS (default: ~/riscdev/cheriot_tools).
+Use --docker to run generation and Sail in the TestRIG container instead.
 
 Use --case_cnt to override the number of generated tests, for example:
   run_cheriot_kudu_rvfi.py --case_cnt 500
 """
 
 import argparse
+import fcntl
+import hashlib
+import json
 import os
 import re
 import shlex
@@ -17,6 +22,8 @@ import shutil
 import subprocess
 import sys
 import random
+import uuid
+from contextlib import contextmanager, nullcontext
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Optional
@@ -30,6 +37,7 @@ HEX_RE = re.compile(r"0x([0-9a-fA-F]+)")
 DEC_RE = re.compile(r"\b([0-9]+)\b")
 BIN_RE = re.compile(r"0b([01_]+)")
 MASK72 = (1 << 72) - 1
+COV_METRICS = "line+cond+tgl+fsm+branch+assert"
 
 SUPPORTED_CSR_ADDRESSES = frozenset({
     0xF11,
@@ -459,6 +467,27 @@ def require_dir(path, description):
         raise FileNotFoundError("{} not found: {}".format(description, path))
 
 
+def activate_local_tools():
+    tools_dir = Path(
+        os.environ.get("CHERIOT_TOOLS") or "~/riscdev/cheriot_tools"
+    ).expanduser()
+    activate_script = tools_dir / "activate.sh"
+    require_file(
+        activate_script,
+        "Local tool activation script (set CHERIOT_TOOLS or use --docker)",
+    )
+    result = subprocess.run(
+        ["bash", "-c", 'set -e; source "$1" >&2; env -0', "bash", str(activate_script)],
+        check=True,
+        stdout=subprocess.PIPE,
+    )
+    os.environ.update(
+        os.fsdecode(entry).split("=", 1)
+        for entry in result.stdout.split(b"\0")
+        if entry
+    )
+
+
 # ---- workflow steps ----
 
 def run_testrig(
@@ -470,6 +499,7 @@ def run_testrig(
     test_name=None,
     phase1_no_sail=False,
     stop_after=None,
+    use_docker=False,
 ):
     if case_cnt is None:
         case_cnt = 100
@@ -496,6 +526,10 @@ def run_testrig(
         command_args.append("--phase1-only")
     elif stop_after is not None:
         raise ValueError("invalid stop_after value: {}".format(stop_after))
+    if not use_docker:
+        run_cmd(["bash"] + command_args, cwd=root)
+        return
+
     command = " ".join(shlex.quote(arg) for arg in command_args)
     command += (
         "; run_status=$?; "
@@ -520,7 +554,7 @@ def run_testrig(
     )
 
 
-def run_phase2_sail(root, sail_mode, phase2_instr_count):
+def run_phase2_sail(root, sail_mode, phase2_instr_count, use_docker=False):
     elf_dir = root / "two_phase_output" / "elfs"
     rvfi_to_text = root / "utils" / "scripts" / "rvfi_to_text.py"
 
@@ -548,6 +582,31 @@ def run_phase2_sail(root, sail_mode, phase2_instr_count):
         "--inst-limit", str(phase2_instr_count),
         "--skip-ibex",
     ]
+    print("\nRunning Phase-2 Sail simulation with existing ELFs ...", flush=True)
+    if not use_docker:
+        run_cmd(command_args, cwd=root)
+        rvfi_bins = sorted(
+            (root / "two_phase_output" / "rvfi_bin_phase2").glob("*_phase2.rvfi.bin")
+        )
+        if not rvfi_bins:
+            raise RuntimeError("No Phase-2 binary RVFI traces were produced")
+        for rvfi_bin in rvfi_bins:
+            run_cmd(
+                [
+                    "python3",
+                    str(rvfi_to_text),
+                    "--input", str(rvfi_bin),
+                    "--output", str(
+                        root / "two_phase_output" / "results"
+                        / rvfi_bin.stem
+                    ),
+                    "--lenient",
+                ],
+                cwd=root,
+            )
+        print("Decoded {} Phase-2 RVFI trace(s).".format(len(rvfi_bins)), flush=True)
+        return
+
     command = " ".join(shlex.quote(arg) for arg in command_args)
     command += (
         "; run_status=$?; "
@@ -572,7 +631,6 @@ def run_phase2_sail(root, sail_mode, phase2_instr_count):
         "exit $chmod_status"
     )
 
-    print("\nRunning Phase-2 Sail simulation with existing ELFs ...", flush=True)
     run_cmd(
         [
             "docker",
@@ -641,14 +699,98 @@ def convert_elfs_to_dii(root):
     return dii_files
 
 
-def run_simulations(root, dii_files, rvfi_max, sail_mode):
-    verilator_dir = root / "riscv-implementations" / "cheriot-kudu" / "sim" / "verilator"
-    sim_exe = verilator_dir / "obj_dir" / "Vtb_kudu_top"
-    results_dir = verilator_dir / "results"
+def simulation_dir(root, use_vcs=False):
+    return (
+        root / "riscv-implementations" / "cheriot-kudu" / "sim"
+        / ("run_dii" if use_vcs else "verilator")
+    )
 
-    require_file(sim_exe, "Verilator simulation executable")
+
+def vcs_build_signature(sim_dir):
+    kudu = sim_dir.parent.parent
+    inputs = []
+    for directory in ("rtl", "sim/tb", "sim/fcov"):
+        for pattern in ("*.sv", "*.svh", "*.cpp", "*.h"):
+            inputs.extend((kudu / directory).glob(pattern))
+    inputs.extend(sim_dir / name for name in (
+        "vcscomp", "kudu.vcs.f", "cm_hier.cfg",
+    ))
+    inputs.append(kudu / "sim/fcov/kudu_fcov.f")
+    digest = hashlib.sha256()
+    digest.update(os.environ.get("VCS_HOME", "").encode())
+    for path in sorted(inputs):
+        digest.update(str(path.relative_to(kudu)).encode())
+        digest.update(path.read_bytes())
+    return digest.hexdigest()
+
+
+def compile_vcs(root, coverage):
+    sim_dir = simulation_dir(root, True)
+    require_file(sim_dir / "vcscomp", "run_dii/vcscomp link to ../run/vcscomp")
+    signature = vcs_build_signature(sim_dir)
+    build_dir = sim_dir / ("build_" + uuid.uuid4().hex)
+    build_dir.mkdir()
+    command = ["./vcscomp", "-dii", "-nowave", "-outdir={}".format(build_dir)]
+    if coverage:
+        command.append("-cov")
+    run_cmd(command, cwd=sim_dir)
+    require_file(build_dir / "simv", "compiled VCS executable")
+    (sim_dir / "testrig_vcs_build.json").write_text(json.dumps({
+        "directory": str(build_dir),
+        "signature": signature,
+        "coverage": coverage,
+    }) + "\n")
+
+
+@contextmanager
+def vcs_coverage(sim_dir, sim_exe, cov_dir):
+    cov_dir.parent.mkdir(parents=True, exist_ok=True)
+    with cov_dir.with_name(cov_dir.name + ".lock").open("a") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        signature = vcs_build_signature(sim_dir)
+        marker = cov_dir / "testrig_build.sha256"
+        if cov_dir.exists():
+            if not marker.is_file() or marker.read_text().strip() != signature:
+                raise RuntimeError(
+                    "Coverage database {} is not from this hardware/coverage "
+                    "build; select a fresh --cov-dir to preserve it".format(cov_dir)
+                )
+        else:
+            design = sim_exe.with_name("simv.vdb")
+            require_dir(design, "VCS coverage design database; compile with --cov")
+            shutil.copytree(
+                design, cov_dir, ignore=shutil.ignore_patterns("testdata")
+            )
+            marker.write_text(signature + "\n")
+        print("Accumulating VCS coverage in {}".format(cov_dir), flush=True)
+        yield cov_dir
+
+
+def run_simulations(root, dii_files, rvfi_max, sail_mode, use_vcs=False, cov_dir=None):
+    sim_dir = simulation_dir(root, use_vcs)
+    sim_exe = sim_dir / ("simv" if use_vcs else "obj_dir/Vtb_kudu_top")
+    if use_vcs:
+        metadata = sim_dir / "testrig_vcs_build.json"
+        require_file(metadata, "VCS build metadata; run run_sim.sh --vcs to compile")
+        build = json.loads(metadata.read_text())
+        if build["signature"] != vcs_build_signature(sim_dir):
+            raise RuntimeError("VCS build is stale; rebuild with run_sim.sh --vcs")
+        if cov_dir is not None and not build["coverage"]:
+            raise RuntimeError("VCS build has no coverage; rebuild with --vcs --cov")
+        sim_exe = Path(build["directory"]) / "simv"
+    require_file(sim_exe, "VCS simulation executable" if use_vcs else "Verilator simulation executable")
+    coverage = vcs_coverage(sim_dir, sim_exe, cov_dir) if cov_dir is not None else nullcontext()
+    with coverage:
+        return run_simulation_cases(
+            sim_dir, sim_exe, dii_files, rvfi_max, sail_mode, use_vcs, cov_dir
+        )
+
+
+def run_simulation_cases(sim_dir, sim_exe, dii_files, rvfi_max, sail_mode, use_vcs, cov_dir):
+    results_dir = sim_dir / "results"
     clean_dir(results_dir)
-
+    run_tag = "testrig_" + uuid.uuid4().hex
+    failures = []
     instr_gnt_wmax  = random.randint(0, 2)
     instr_resp_wmax = random.randint(0, 1)
     data_gnt_wmax   = random.randint(0, 2)
@@ -668,14 +810,14 @@ def run_simulations(root, dii_files, rvfi_max, sail_mode):
 
         # Remove stale logs before each run so missing-output errors are real.
         for log_name in ["rvfi_kudu_core.log", "trace_kudu_core.log"]:
-            stale = verilator_dir / log_name
+            stale = sim_dir / log_name
             if stale.exists():
                 stale.unlink()
 
         sim_args = [
             str(sim_exe),
             "+TEST={}".format(test_name),
-            "+BINDIR=../../../../two_phase_output/elfs",
+            "+BINDIR={}".format(dii.parent),
             "+RVFI_MAX={}".format(rvfi_max),
             "+INSTR_GNT_WMAX={}".format(instr_gnt_wmax),
             "+INSTR_RESP_WMAX={}".format(instr_resp_wmax),
@@ -684,22 +826,39 @@ def run_simulations(root, dii_files, rvfi_max, sail_mode):
         ]
         if sail_mode == "rv32":
             sim_args.append("+PMODE=0")
+        if use_vcs:
+            sim_args.append("+vcs+lic+wait")
+        if cov_dir is not None:
+            sim_args.extend([
+                "-cm", COV_METRICS,
+                "-cm_dir", str(cov_dir),
+                "-cm_name", "{}__{}".format(
+                    run_tag, re.sub(r"[^A-Za-z0-9_]", "_", test_name)
+                ),
+            ])
+        try:
+            run_cmd(sim_args, cwd=sim_dir, quiet=not use_vcs)
+        except subprocess.CalledProcessError as error:
+            if not use_vcs:
+                raise
+            failures.append(test_name)
+            print("ERROR: {} exited with code {}".format(
+                test_name, error.returncode
+            ), file=sys.stderr, flush=True)
 
-        run_cmd(
-            sim_args,
-            cwd=verilator_dir,
-            quiet=True,
-        )
+        for log_name, suffix in (("rvfi_kudu_core.log", "rvfi"),
+                                 ("trace_kudu_core.log", "trace")):
+            log_path = sim_dir / log_name
+            if log_path.is_file():
+                shutil.move(str(log_path), str(results_dir / (test_name + "." + suffix)))
+            elif test_name not in failures:
+                failures.append(test_name)
+                print("ERROR: {} did not produce {}".format(
+                    test_name, log_name
+                ), file=sys.stderr, flush=True)
 
-        rvfi_log = verilator_dir / "rvfi_kudu_core.log"
-        trace_log = verilator_dir / "trace_kudu_core.log"
-
-        require_file(rvfi_log, "simulation RVFI log after test {}".format(test_name))
-        require_file(trace_log, "simulation trace log after test {}".format(test_name))
-
-        shutil.move(str(rvfi_log), str(results_dir / "{}.rvfi".format(test_name)))
-        shutil.move(str(trace_log), str(results_dir / "{}.trace".format(test_name)))
-
+    if failures:
+        raise RuntimeError("RTL simulation failed for: {}".format(", ".join(failures)))
     return results_dir
 
 
@@ -811,7 +970,7 @@ def check_results(
     if not rvfi_files:
         raise RuntimeError("No *.rvfi files found in {}".format(results_dir))
 
-    print("Comparing sail results vs verilator ...", flush=True)
+    print("Comparing Sail results vs RTL simulation ...", flush=True)
 
     conditional_passes = []
 
@@ -900,6 +1059,29 @@ def main():
         "--root",
         default=".",
         help="TestRIG repository root. Default: current directory",
+    )
+
+    parser.add_argument(
+        "--docker",
+        action="store_true",
+        help="Run generation and Sail in Docker instead of using local tools "
+             "from $CHERIOT_TOOLS (default: ~/riscdev/cheriot_tools)",
+    )
+    parser.add_argument(
+        "--vcs", action="store_true",
+        help="Use local VCS simv in cheriot-kudu/sim/run_dii instead of Verilator",
+    )
+    parser.add_argument(
+        "--compile-only", action="store_true",
+        help="Build VCS into a fresh output directory and stop; requires --vcs",
+    )
+    parser.add_argument(
+        "--cov", action="store_true",
+        help="Accumulate SystemVerilog/code coverage; requires --vcs",
+    )
+    parser.add_argument(
+        "--cov-dir", type=Path, default=None,
+        help="Persistent VCS database; relative to run_dii. Default: cov_testrig.vdb",
     )
 
     parser.add_argument(
@@ -1024,6 +1206,20 @@ def main():
 
     args = parser.parse_args()
 
+    if args.vcs and args.remote_vcs:
+        parser.error("--vcs and --remote_vcs are mutually exclusive")
+    if args.cov and not args.vcs:
+        parser.error("--cov requires --vcs")
+    if args.cov_dir is not None and not args.cov:
+        parser.error("--cov-dir requires --cov")
+    if args.compile_only and not args.vcs:
+        parser.error("--compile-only requires --vcs")
+    if args.compile_only and any((
+        args.vengine_only, args.phase1_only, args.diff_only,
+        args.phase2_only, args.verilog_only,
+    )):
+        parser.error("--compile-only cannot be combined with a phase-only mode")
+
     if args.phase1_instr_count <= 0:
         parser.error("--phase1_instr_count must be greater than zero")
 
@@ -1046,12 +1242,32 @@ def main():
     root = Path(args.root).resolve()
 
     try:
+        if (
+            args.vcs and not (os.environ.get("LSB_JOBID") or os.environ.get("VOV_JOBID"))
+            and not (args.diff_only or args.vengine_only or args.phase1_only)
+        ):
+            return subprocess.call(
+                ["submit", "-i", sys.executable, str(Path(__file__).resolve())]
+                + sys.argv[1:],
+            )
+        if args.compile_only:
+            compile_vcs(root, args.cov)
+            return 0
+        if not args.docker and not args.diff_only:
+            activate_local_tools()
         supported_csrs = (
             SUPPORTED_CSR_ADDRESSES if args.relaxed_compare else frozenset()
         )
-        verilator_dir = root / "riscv-implementations" / "cheriot-kudu" / "sim" / "verilator"
-        sim_bin = verilator_dir / "bin"
-        results_dir = verilator_dir / "results"
+        sim_dir = simulation_dir(root, args.vcs)
+        results_dir = sim_dir / "results"
+        cov_dir = None
+        if args.cov:
+            cov_dir = args.cov_dir or Path("cov_testrig.vdb")
+            if not cov_dir.name.endswith(".vdb"):
+                cov_dir = cov_dir.with_name(cov_dir.name + ".vdb")
+            if not cov_dir.is_absolute():
+                cov_dir = sim_dir / cov_dir
+            cov_dir = cov_dir.resolve()
 
         ref_dir = root / "two_phase_output" / "results"
 
@@ -1065,6 +1281,7 @@ def main():
                 test_name=args.test,
                 phase1_no_sail=args.phase1_no_sail,
                 stop_after="vengine" if args.vengine_only else "phase1",
+                use_docker=args.docker,
             )
             return 0
 
@@ -1087,6 +1304,7 @@ def main():
                 root=root,
                 sail_mode=args.sail_mode,
                 phase2_instr_count=args.phase2_instr_count,
+                use_docker=args.docker,
             )
         elif not args.verilog_only:
             run_testrig(
@@ -1097,6 +1315,7 @@ def main():
                 phase2_instr_count=args.phase2_instr_count,
                 test_name=args.test,
                 phase1_no_sail=args.phase1_no_sail,
+                use_docker=args.docker,
             )
         # sim_bin = prepare_sim_bin(root)
         # ref_dir = prepare_ref_trace(root)
@@ -1115,6 +1334,8 @@ def main():
                 dii_files,
                 args.phase2_instr_count,
                 args.sail_mode,
+                use_vcs=args.vcs,
+                cov_dir=cov_dir,
             )
 
         check_results(

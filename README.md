@@ -1,6 +1,8 @@
-# CHERIoT TestRIG — two-phase execution
+# CHERIoT TestRIG - Sail and Kudu RVFI comparison
 
-Two-phase randomised testing for the CHERIoT Sail model:
+Two-phase randomised testing against Sail, followed by Kudu RTL replay and
+RVFI comparison. The flow supports CHERIoT and standard RV32, local tools or
+Docker for generation/Sail, and Verilator or VCS for RTL simulation:
 
 1. **Generate** random RV32 instruction streams (RV32I + CHERIoT Xcheri).
 2. **Phase 1** — run each stream through Sail once (`-f` instruction-file
@@ -11,21 +13,196 @@ Two-phase randomised testing for the CHERIoT Sail model:
      instr / reg / mem / rvfi / platform / exception).
    - `results/trace_NNN_phase2.rvfi` — labeled v1 RVFI text decoded
      from the binary trace the patched Sail emits on the ELF re-exec
-     path. **This is the primary deliverable.**
+     path. **This is the comparison reference.**
+4. **RTL replay and comparison** - select conflict-free ELFs, replay them in
+   Kudu, and compare the retired RVFI packets against Phase-2 Sail.
 
-Inputs, intermediates, and outputs all land in `./two_phase_output/`.
+Generation and Sail outputs land in **./two_phase_output/**. Kudu builds,
+RTL traces and optional coverage live in the selected simulator directory
+under **riscv-implementations/cheriot-kudu/sim/**.
 
 > Original upstream README is preserved as
 > [`README.orig.md`](./README.orig.md).
 > RVFI-DII protocol notes are in [`RVFI-DII.md`](./RVFI-DII.md).
 
-For the end-to-end flow starting at `run_sim.sh`, including normal Phase 1,
-`--phase1_no_sail`, script inputs/outputs, and Kudu RVFI comparison, see
-[`SIMULATION_FLOW.md`](./SIMULATION_FLOW.md).
+The current entry points and backend selection are documented below.
+[SIMULATION_FLOW.md](./SIMULATION_FLOW.md) provides detailed phase and file-format
+descriptions, but its Docker-default/backend discussion predates the local-tools
+and local VCS options.
 
 ---
 
-## Run with Docker (recommended)
+## End-to-end flow: run_sim.sh
+
+Run commands from the TestRIG repository root after initializing the submodules
+and preparing either the [local tools](#local-tool-and-sail-setup-linux) or the
+[Docker image](#standalone-sail-flow-with-docker).
+
+**Local tools are the default.** Both **run_sim.sh** and
+**utils/scripts/run_cheriot_kudu_rvfi.py** automatically source
+**${CHERIOT_TOOLS:-$HOME/riscdev/cheriot_tools}/activate.sh** for native
+generation/Sail execution. Set **CHERIOT_TOOLS** to use another installation.
+
+| Options | Generation and Sail | Kudu RTL |
+|---|---|---|
+| None | Local tools | Local Verilator |
+| **--docker** | Docker Compose service **testrig** | Local Verilator |
+| **--vcs** | Local tools | VCS in the local checkout's **sim/run_dii** |
+| **--docker --vcs** | Docker Compose service **testrig** | VCS in the local checkout's **sim/run_dii** |
+
+Docker selection does not put the RTL simulator in the container. Host Python
+with **pyelftools** is still needed for ELF selection; the selected host RTL
+toolchain must also be available. The drivers do not build the Docker image.
+
+```bash
+# Small native CHERIoT run: one wrapper invocation, one generated test.
+./run_sim.sh --test arith --case_cnt 1 \
+    --phase1_instr_count 128 --phase2_instr_count 160 1
+
+# Use Docker for generation/Sail; keep Verilator on the host.
+./run_sim.sh --docker --test arith --case_cnt 1 1
+
+# Select VCS; coverage remains off unless --cov is supplied.
+./run_sim.sh --vcs --test arith --case_cnt 1 1
+
+# Enable cumulative functional and code coverage.
+./run_sim.sh --vcs --cov --test arith --case_cnt 1 \
+    --phase1_instr_count 128 --phase2_instr_count 160 1
+
+# Standard RV32 Sail and +PMODE=0 on the same CHERIoT-capable VCS model.
+./run_sim.sh -rv32 --vcs --cov --test arith --case_cnt 1 1
+```
+
+The final positional **N** counts complete Python-wrapper invocations, not
+individual traces. Its default is **1000**. Each invocation generates
+**--case_cnt** traces, default **100**; both instruction limits default to
+**1000**, with **--phase2_instr_count** inheriting **--phase1_instr_count**
+when omitted. The normal template is **caprandom**; explicitly choose an
+RV32-compatible template such as **arith** or **random** with **-rv32**.
+
+**--phase1_no_sail** constructs ELFs directly using **build_struct_elf.py**,
+requires a QCVEngine supporting **strrandom**, and selects that template when
+**--test** is omitted. It skips only Phase-1 Sail; Phase-2 Sail is still required.
+It cannot be combined with **-rv32**.
+
+The older **--remote_vcs USER@HOST** backend is separate from **--vcs** and
+retains its site-specific SSH/shared-directory setup. These options are mutually
+exclusive; **--cov** applies only to the local-checkout **--vcs** backend.
+
+### VCS compilation and cumulative coverage
+
+Load the farm's VCS tool environment before using **--vcs**. Outside an existing
+LSF/NC job, either driver automatically submits its VCS-enabled invocation through
+**submit -i**. The shell driver compiles once before its wrapper loop; simulations
+run sequentially inside that allocation rather than submitting each test.
+Simulations queue for a runtime license when none is available.
+
+The VCS working directory is
+**riscv-implementations/cheriot-kudu/sim/run_dii**. It contains these compiler-input
+links:
+
+| Link in sim/run_dii | Target |
+|---|---|
+| **vcscomp** | **../run/vcscomp** |
+| **kudu.vcs.f** | **../run/kudu.vcs.f** |
+| **cm_hier.cfg** | **../run/cm_hier.cfg** |
+
+The compiler runs with **-dii -nowave** and a fresh **-outdir=build_<unique-id>**;
+**--cov** adds **-cov**. Both **simv32** and **simv** are built, but this flow
+uses **simv** for both runtime modes, adding **+PMODE=0** for RV32. The build
+directory and coverage-enabled status are recorded in
+**run_dii/testrig_vcs_build.json** for subsequent Python invocations.
+
+**--cov** enables the SystemVerilog functional coverage model plus
+**line+cond+tgl+fsm+branch+assert** code/assertion coverage. The hierarchy
+configuration limits code coverage to **tb_kudu_top.dut**.
+
+Coverage accumulates in **run_dii/cov_testrig.vdb** by default. Each simulated
+test gets a unique record; later invocations, including compatible recompiles
+and RV32-mode runs, retain earlier records. A database lock serializes coverage
+writers. Existing **cov_kudu.vdb** databases are not used or reset.
+
+Use **--cov-dir DIR** to select another campaign. Relative paths resolve from
+**sim/run_dii**, and **.vdb** is appended when omitted. **--cov** requires
+**--vcs**, and **--cov-dir** requires **--cov**. A database with missing or
+incompatible build provenance is rejected without replacing it; after changing
+RTL, the coverage model or compiler inputs, select a fresh **--cov-dir**.
+The Python runner also rejects stale or non-coverage executables for coverage
+runs; rebuild first.
+
+Reports are generated separately. For example, on the farm, from the TestRIG
+root, write a report into a fresh scratch directory:
+
+```bash
+report_dir="$(mktemp -d "/home/scratch/fortress/$USER/testrig_urg_XXXXXXXX")"
+submit -i urg \
+    -dir "$PWD/riscv-implementations/cheriot-kudu/sim/run_dii/cov_testrig.vdb" \
+    -format text -report "$report_dir"
+```
+
+Use the selected campaign's database path if **--cov-dir** was supplied.
+
+### Python entry point and reuse modes
+
+**utils/scripts/run_cheriot_kudu_rvfi.py** orchestrates generation/Sail,
+ELF conflict filtering, RTL execution and comparison. It accepts **--docker**,
+**--vcs**, **--cov**, **--cov-dir**, and **--root DIR**. Unlike the shell wrapper,
+it reuses an existing RTL build unless **--vcs --compile-only** is requested.
+Use **--sail-mode rv32** instead of the shell wrapper's **-rv32**.
+
+| Python option | Work performed |
+|---|---|
+| **--vengine_only** | Generate instruction text only |
+| **--phase1_only** | Generate instruction text and Phase-1 ELFs |
+| **--phase2_only** | Reuse existing ELFs; rerun Phase-2 Sail, RTL and comparison |
+| **--verilog_only** | Reuse existing ELFs and Sail results; rerun RTL and comparison |
+| **--diff_only** | Compare existing Sail/selected-backend RTL results only; no tool activation or farm submission |
+| **--vcs --compile-only** | Build VCS and stop; cannot be combined with a phase-only mode |
+
+For example, after generating the 160-packet reference in the VCS example:
+
+```bash
+# Optional rebuild without regenerating the program or reference.
+python3 utils/scripts/run_cheriot_kudu_rvfi.py --vcs --cov --compile-only
+
+# Reuse the program/reference and append another coverage test record.
+python3 utils/scripts/run_cheriot_kudu_rvfi.py --vcs --cov \
+    --verilog_only --phase2_instr_count 160
+
+# Strict comparison of existing VCS results, without running a simulator.
+python3 utils/scripts/run_cheriot_kudu_rvfi.py --vcs --diff_only \
+    --phase2_instr_count 160 --packet-slack 0 --no-relaxed_compare
+```
+
+Pass the same **--cov-dir** when reusing a custom campaign. Phase-2 limits should
+match the existing reference. Default comparison enables known-benign mismatch
+rules and permits an RVFI packet shortfall of **200**; the final example disables
+both allowances.
+
+### Outputs and retention
+
+| Location | Contents |
+|---|---|
+| **two_phase_output/** | Generated instruction text, ELFs, data/tag overlays, Sail logs and Phase-2 RVFI |
+| **cheriot-kudu/sim/verilator/results/** | Verilator **trace_NNN.rvfi** and **trace_NNN.trace** |
+| **cheriot-kudu/sim/run_dii/results/** | VCS **trace_NNN.rvfi** and **trace_NNN.trace** |
+| **cheriot-kudu/sim/run_dii/build_<unique-id>/** | Fresh VCS executables, compiler logs and optional coverage design databases |
+| **cheriot-kudu/sim/run_dii/cov_testrig.vdb/** | Persistent cumulative test coverage, separate from ordinary results |
+
+The **cheriot-kudu/** paths above are under **riscv-implementations/**.
+Normal wrapper runs clean **two_phase_output/** and replace the selected
+backend's **results/**; test numbering restarts on each outer invocation.
+Archive results you need before another run. Coverage and previous VCS build
+directories are retained.
+
+Use a fresh scratch-backed checkout/workspace for verification artifacts rather
+than a quota-limited home directory. **--cov-dir** relocates only coverage;
+**TMPDIR** relocates temporary files, not the fixed build/Sail/result directories.
+The standalone Sail driver accepts **--work-dir** for its own outputs.
+
+---
+
+## Standalone Sail flow with Docker
 
 Requires Docker Desktop (Mac/Windows) or Docker Engine (Linux).
 
@@ -154,31 +331,60 @@ If upstream renames a branch, edit `TESTRIG_BRANCH`,
 The wrapper `scripts/docker_build.sh` is just
 `setup_submodules.sh && docker compose build "$@"`.
 
-### Prebuilt Sail binary
+### Container and host Sail binaries
 
-The repo ships a prebuilt Linux x86_64 `cheri_riscv_rvfi_RV32` at
-`riscv-implementations/cheriot-sail/c_emulator/`. After
-`setup_submodules.sh` brings the submodules onto
-`cheriot-dii-read-from-file`, the next Docker build replaces that
-prebuilt binary with a fresh build from that tip — so you always get
-the patched binary in the image even if the checked-in artefact is
-stale. If you want native macOS execution instead of Docker, rebuild
-from source (see `BUILD_SAIL_MACOS.md`).
+The Dockerfile builds both the CHERIoT and standard RV32 RVFI simulators from
+the checked-out Sail sources. These binaries are installed **inside the image**;
+building Docker does not install native executables into the host checkout.
+Host binaries must be built or installed separately for local-tools execution,
+as described below. Do not rely on an old prebuilt artifact being present or
+matching the current source revision.
 
 ---
 
-## Run without Docker (Linux)
+## Local tool and Sail setup (Linux)
+
+The end-to-end drivers expect **~/riscdev/cheriot_tools/activate.sh**, or an
+installation selected by **CHERIOT_TOOLS**, to expose the local tools and
+libraries. Native execution needs Python 3 with **pyelftools** and **LIEF**,
+the selected Sail RVFI model and its runtime libraries, and normally QCVEngine.
+Building the generator/models also needs GHC/Cabal, Sail, Z3, ELFIO and a
+compatible C/C++ toolchain. Verilator is needed for the default RTL backend;
+VCS and farm submission tools are needed for **--vcs**.
+
+The native Sail executables must exist at these paths (executable symlinks to
+matching native builds are also supported):
+
+| Mode | Path relative to TestRIG |
+|---|---|
+| CHERIoT | **riscv-implementations/cheriot-sail/c_emulator/cheri_riscv_rvfi_RV32** |
+| RV32 | **riscv-implementations/cheriot-sail/sail-riscv/c_emulator/riscv_rvfi_RV32** |
+
+Installing or activating the tools alone does not create these model binaries.
+For build instructions, see
+[cheriot-sail/RUNNING.md](./riscv-implementations/cheriot-sail/RUNNING.md)
+or [BUILD_SAIL_MACOS.md](./BUILD_SAIL_MACOS.md). Use the branches selected by
+**scripts/setup_submodules.sh** for this TestRIG flow.
+
+Check the installation before running:
 
 ```bash
-sudo apt-get install -y libgmp10 python3
-./run_two_phase.sh --count 10 --instructions 50 --clean
+source "${CHERIOT_TOOLS:-$HOME/riscdev/cheriot_tools}/activate.sh"
+python3 -c 'import elftools, lief'
+riscv-implementations/cheriot-sail/c_emulator/cheri_riscv_rvfi_RV32 --help
+# Needed only for standard RV32 runs:
+riscv-implementations/cheriot-sail/sail-riscv/c_emulator/riscv_rvfi_RV32 --help
 ```
 
-The prebuilt binary needs `libgmp.so.10`, `libstdc++.so.6`, and a
-2022-era glibc. On other distros, install the equivalents.
+The end-to-end drivers activate the tools automatically. The standalone
+**run_two_phase.sh** does not: source the activation script yourself first,
+then select a fresh output directory:
 
-For a native build (required on macOS, or if you want to modify
-Sail), see [`BUILD_SAIL_MACOS.md`](./BUILD_SAIL_MACOS.md).
+```bash
+work_dir="$(mktemp -d "/home/scratch/fortress/$USER/testrig_sail_XXXXXXXX")"
+./run_two_phase.sh --case_cnt 1 --phase1_instr_count 128 \
+    --phase2_instr_count 160 --test arith --work-dir "$work_dir"
+```
 
 ---
 
@@ -186,16 +392,26 @@ Sail), see [`BUILD_SAIL_MACOS.md`](./BUILD_SAIL_MACOS.md).
 
 ```
   -c, --count N          number of random traces          (default: 10)
-  -n, --instructions N   instructions per trace           (default: 50)
+  -n, --instructions N   Phase-1 generation size           (default: 1000)
+      --case_cnt N      alias for --count
+      --phase1_instr_count N
+                         alias for --instructions
+      --phase2_instr_count N
+                         Phase-2 instruction limit (default: Phase-1 size)
+      --sail-model MODE cheriot | rv32                     (default: cheriot)
   -a, --architecture A   arch string (drives register range) (default:
-                                       rv32ecZifencei_Xcheriot)
+                          CHERIoT: rv32ecZifencei_Xcheriot; RV32: rv32imac)
   -w, --work-dir DIR     output directory                  (default:
                                        ./two_phase_output)
   -s, --seed N           RNG seed (Python fallback only; QCVEngine ignores)
       --gen MODE         generator: auto | qcvengine | python (default: auto)
-      --template LABEL   QCVEngine template to use        (default: caprandom)
+      --template LABEL   QCVEngine template (default: CHERIoT: caprandom;
+                                            RV32: random)
+      --test LABEL       alias for --template
       --phase1_no_sail   build Phase-1 ELFs directly with build_struct_elf.py
                          (uses/requires the strrandom template)
+      --vengine-only    generate instruction text only
+      --phase1-only     stop after generating Phase-1 ELFs
       --clean            wipe work-dir contents first
   -h, --help             show this help
 ```
@@ -266,18 +482,30 @@ docker compose run --rm testrig python3 utils/scripts/batch_generate_instruction
 
 ```
 .
-├── Dockerfile                          # runtime-only image (ubuntu:22.04 + libgmp10 + python3)
-├── docker-compose.yml                  # testrig, testrig-{quicktest,fulltest,sail-only,custom}
-├── run_two_phase.sh                    # one-shot driver
-├── utils/scripts/
-│   ├── batch_generate_instructions.py  # hex-encoded RV32 + Xcheri generator
-│   ├── generate_elfs_from_traces.py    # phase 1 (ELF + binary RVFI)
-│   ├── rvfi_to_text.py                 # RVFI v1 binary → verbose labeled text
-│   ├── run_two_phase_execution.py      # phase 2 (full Sail log)
-│   └── compare_rvfi_text.py            # (optional) text-trace comparator
-├── riscv-implementations/
-│   └── cheriot-sail/                   # submodule; c_emulator/ has the Sail RVFI binary
-├── vengines/QuickCheckVEngine/         # authoritative CHERIoT instr encodings (Haskell, source of truth)
-├── BUILD_SAIL_MACOS.md                 # native-build instructions for macOS
-└── README.orig.md                      # upstream TestRIG README
++-- Dockerfile                         # multi-stage Sail/QCVEngine build and runtime image
++-- docker-compose.yml                 # standalone Sail services
++-- run_sim.sh                         # build RTL once, repeat the complete comparison flow
++-- run_two_phase.sh                   # generation, Phase 1, data embedding and Phase 2
++-- scripts/
+|   +-- setup_submodules.sh            # select/update the configured source branches
+|   +-- docker_build.sh                # source setup followed by Docker image build
++-- utils/scripts/
+|   +-- run_cheriot_kudu_rvfi.py        # local/Docker Sail, Verilator/VCS, coverage and comparison
+|   +-- batch_generate_instructions.py # Python instruction-generator fallback
+|   +-- generate_elfs_from_traces.py    # normal Phase 1: Sail instruction file -> ELF
+|   +-- build_struct_elf.py             # --phase1_no_sail: structured instructions -> ELF
+|   +-- gen_addata.py                   # embed shared data/tag overlays into ELFs
+|   +-- run_phase2_sail.py              # ELF replay -> Sail log and binary RVFI
+|   +-- rvfi_to_text.py                 # binary RVFI -> labeled text
+|   +-- elf2dii_batch.py                # conflict-free ELF selection
+|   +-- compare_rvfi_text.py            # standalone text-trace comparator
++-- riscv-implementations/
+|   +-- cheriot-sail/                   # CHERIoT model and nested sail-riscv RV32 model
+|   +-- cheriot-kudu/
+|       +-- sim/verilator/              # default RTL build/run directory
+|       +-- sim/run_dii/                # VCS compiler links, builds, results and coverage
++-- vengines/QuickCheckVEngine/         # authoritative Haskell instruction generator
++-- SIMULATION_FLOW.md                 # detailed phase/file-format description
++-- BUILD_SAIL_MACOS.md                 # native-build instructions for macOS
++-- README.orig.md                     # upstream TestRIG README
 ```
