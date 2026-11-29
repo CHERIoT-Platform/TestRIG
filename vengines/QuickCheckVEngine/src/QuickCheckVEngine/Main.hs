@@ -316,6 +316,7 @@ allTests = [
            , ("capauth",    "CHERIoT Capability Load/Store Authority Template",       has_cheri,                                randomCapAuthTest)
            , ("capjump",    "CHERIoT Capability Jump/Sentry Template",                has_cheri,                                randomCapJumpTest)
            , ("ctxmix",     "CHERIoT Pipeline-Context Jump/LSU/Trap Mix Template",    has_cheri,                                randomCtxMixTest)
+           , ("rv32ctxmix", "RV32 Pipeline-Context Jump/AMO/LSU/Trap Mix Template",  andPs [has_xlen_32, has_m, has_a, has_c, not . has_cheri], randomRv32CtxMixTest)
            ]
   where andPs = foldl (\k p x -> p x && k x) (const True)
 

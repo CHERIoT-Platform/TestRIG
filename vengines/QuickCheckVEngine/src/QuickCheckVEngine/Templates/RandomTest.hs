@@ -35,9 +35,11 @@
 module QuickCheckVEngine.Templates.RandomTest (
   legalLoadStore,
   randomLoadStoreTest,
+  randomRv32CtxMixTest,
   randomTest
 ) where
 
+import Data.Bits (shiftL, (.|.))
 import Test.QuickCheck
 import RISCV
 import QuickCheckVEngine.Template
@@ -157,6 +159,122 @@ randomLoadStoreTest = random $ do
 
   return $
     randomizeFullIntRegs <> repeatTillEnd (genRandomLoadStoreTest baseOffset)
+
+-- | Base register of rv32ctxmix memory accesses.  It holds a word-aligned
+-- data address and no rv32ctxmix operation ever writes it.
+ctxBase :: Integer
+ctxBase = 31
+
+-- | One 32-bit rv32ctxmix operation whose destination avoids 'ctxBase' and
+-- the registers in 'avoid'.  AMOs, loads and stores address 'ctxBase'
+-- directly, with no address set-up in front, so they pair with any other
+-- class in the issue slots.  Branches and JALs land on the next
+-- instruction and ECALL/EBREAK/illegal resume at mepc + 4 in the Sail
+-- trap handler, so control flow never depends on data.  x15 is clobbered
+-- by that handler and is therefore never used to hold a jump target.
+rv32CtxMixOp :: [Integer] -> Gen [Instruction]
+rv32CtxMixOp avoid = do
+  rd   <- suchThat (choose (1, 30)) (`notElem` avoid)
+  rs1  <- fullIntReg
+  rs2  <- fullIntReg
+  aq   <- bits 1
+  rl   <- bits 1
+  bOff <- choose (-128, 127)
+  hOff <- (* 2) <$> choose (-64, 63)
+  wOff <- (* 4) <$> choose (-32, 31)
+  imm     <- bits 12
+  longImm <- bits 20
+  illegalHi <- bits 25
+  amo <- elements [ amoswap_w, amoadd_w, amoxor_w, amoand_w, amoor_w
+                  , amomin_w, amomax_w, amominu_w, amomaxu_w ]
+  load <- elements [ lb rd ctxBase bOff, lbu rd ctxBase bOff
+                   , lh rd ctxBase hOff, lhu rd ctxBase hOff
+                   , lw rd ctxBase wOff ]
+  store <- elements [ sb ctxBase rs2 bOff, sh ctxBase rs2 hOff
+                    , sw ctxBase rs2 wOff ]
+  csr <- elements [ csrrs rd 0x300 0, csrrs rd 0x304 0, csrrs rd 0x340 0
+                  , csrrw rd 0x340 rs1 ]
+  br <- elements [ beq, bne, blt, bge, bltu, bgeu ]
+  frequency
+    [ (6, return [amo rd ctxBase rs2 aq rl])
+    , (4, return [load])
+    , (3, return [store])
+    , (4, return [csr])
+    , (4, (: []) <$> elements (rv32_m rs1 rs2 rd))
+    , (2, return [auipc rd longImm])
+    , (3, (: []) <$> elements (rv32_i_arith rs1 rs2 rd imm longImm))
+    , (2, return [br rs1 rs2 2])
+    , (2, (\l -> [jal l 2]) <$> elements [0, rd])
+    , (2, elements [[ecall], [ebreak], [fence_i]])
+    , (1, return [MkInstruction ((illegalHi `shiftL` 7) .|. 0x0b)])
+    ]
+
+-- | A jump target register: any of x1-x30 except x15 and 'avoid'.
+ctxTargetReg :: [Integer] -> Gen Integer
+ctxTargetReg avoid = suchThat (choose (1, 30)) (`notElem` (15 : avoid))
+
+-- | One rv32ctxmix window: 0-3 operations before a jump and 1-3 after it.
+-- JALR-type jumps use an auipc/addi target set up ahead of the pre-jump
+-- operations, so the operation right before the jump is random.
+genRv32CtxMixSeq :: Template
+genRv32CtxMixSeq = random $ do
+  tgt   <- ctxTargetReg []
+  preN  <- choose (0, 3)
+  pre   <- concat <$> vectorOf preN (rv32CtxMixOp [tgt])
+  postN <- choose (1, 3)
+  post  <- concat <$> vectorOf postN (rv32CtxMixOp [])
+  link  <- frequency [(3, return 0), (3, return 1), (2, choose (2, 30))]
+  let preBytes = 4 * toInteger (length pre)
+      setup :: Integer -> [Instruction]
+      setup k = [auipc tgt 0, addi tgt tgt (8 + preBytes + k)]
+  (setupSeq, jump) <- frequency
+    [ (6, return (setup 4, [jalr link tgt 0]))
+    , (2, return (setup 2, [c_jr tgt]))
+    , (2, return (setup 2, [c_jalr tgt]))
+    , (4, return ([], [jal link 2]))
+    , (1, return ([], [c_j 2]))
+    , (1, return ([], [c_jal 2]))
+    ]
+  return $ instSeq $ setupSeq ++ pre ++ jump ++ post
+
+-- | Two back-to-back jumps (JAL or JALR, each landing on the next
+-- instruction) after 0-2 random operations.
+genRv32CtxDoubleJump :: Template
+genRv32CtxDoubleJump = random $ do
+  t1    <- ctxTargetReg []
+  t2    <- ctxTargetReg [t1]
+  preN  <- choose (0, 2)
+  pre   <- concat <$> vectorOf preN (rv32CtxMixOp [t1, t2])
+  postN <- choose (1, 2)
+  post  <- concat <$> vectorOf postN (rv32CtxMixOp [])
+  l1    <- elements (filter (/= t2) [0, 1])
+  l2    <- elements [0, 1]
+  let p = 4 * toInteger (length pre)
+      setup :: [Instruction]
+      setup = [auipc t1 0, addi t1 t1 (20 + p), auipc t2 0, addi t2 t2 (16 + p)]
+  j1 <- frequency [(3, return (jalr l1 t1 0)), (1, return (jal l1 2))]
+  j2 <- frequency [(3, return (jalr l2 t2 0)), (1, return (jal l2 2))]
+  return $ instSeq $ setup ++ pre ++ [j1, j2] ++ post
+
+genRv32CtxMixTest :: Template
+genRv32CtxMixTest = random $ do
+  n <- choose (2, 5)
+  return $ dist
+    [ (10, genRv32CtxMixSeq)
+    , (3, genRv32CtxDoubleJump)
+    , (2, random $ instSeq . concat <$> vectorOf n (rv32CtxMixOp []))
+    ]
+
+-- | rv32ctxmix: the RV32IMAC counterpart of ctxmix.  It adds AMOs, which
+-- the CHERIoT Sail model lacks, next to jumps, CSR, load/store, mul/div,
+-- SYS and illegal instructions, for pipeline-context coverage.
+randomRv32CtxMixTest :: Template
+randomRv32CtxMixTest = random $ do
+  low20 <- bits 20
+  let base = 0x08000100 + 4 * low20
+  return $ mconcat [prepReg32 r | r <- [1..30]]
+        <> li32 ctxBase base
+        <> repeatTillEnd genRv32CtxMixTest
 
 -- | 'randomTest' provides a 'Template' for a random test
 randomTest :: Template
