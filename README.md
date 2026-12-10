@@ -26,9 +26,11 @@ under **riscv-implementations/cheriot-kudu/sim/**.
 > RVFI-DII protocol notes are in [`RVFI-DII.md`](./RVFI-DII.md).
 
 The current entry points and backend selection are documented below.
-[SIMULATION_FLOW.md](./SIMULATION_FLOW.md) provides detailed phase and file-format
-descriptions, but its Docker-default/backend discussion predates the local-tools
-and local VCS options.
+[SIMULATION_FLOW.md](./SIMULATION_FLOW.md) provides detailed phase, backend and
+file-format descriptions. [test_list.txt](./test_list.txt) holds the reference
+invocation of every template used for Kudu; the Kudu-side test plan,
+per-template limitations and coverage results are in
+**riscv-implementations/cheriot-kudu/sim/testplan/TestRIG.md**.
 
 ---
 
@@ -77,8 +79,10 @@ The final positional **N** counts complete Python-wrapper invocations, not
 individual traces. Its default is **1000**. Each invocation generates
 **--case_cnt** traces, default **100**; both instruction limits default to
 **1000**, with **--phase2_instr_count** inheriting **--phase1_instr_count**
-when omitted. The normal template is **caprandom**; explicitly choose an
-RV32-compatible template such as **arith** or **random** with **-rv32**.
+when omitted. The normal template is **caprandom**; **run_sim.sh -rv32**
+still forwards it, so explicitly choose an RV32-compatible template such as
+**rv32mem**, **rv32ctxmix**, **random**, **compressed** or **arith** (see
+[Templates](#whats-in-the-generated-streams)).
 
 **--phase1_no_sail** constructs ELFs directly using **build_struct_elf.py**,
 requires a QCVEngine supporting **strrandom**, and selects that template when
@@ -418,36 +422,75 @@ work_dir="$(mktemp -d "/home/scratch/fortress/$USER/testrig_sail_XXXXXXXX")"
 
 ### What's in the generated streams
 
-By default the driver uses the **QCVEngine** Haskell generator — the same
-one used by the upstream CHERIoT verification engine. It's built into the
-Docker image automatically (`hs-builder` stage), installed on `PATH` as
-`qcvengine-gen`, and invoked via its `--output-dir` mode, which bypasses
-sockets and writes hex instruction files directly (no RVFI-DII
-round-tripping required). On hosts without Docker, build it locally:
+By default the driver uses the **QCVEngine** Haskell generator, the same one
+used by the upstream CHERIoT verification engine, in its **--output-dir** mode:
+it writes hex instruction files directly, with no RVFI-DII socket exchange.
+**run_two_phase.sh** (generator mode **auto**) takes the first of
+**qcvengine-gen** on **PATH**, **QCVEngine** on **PATH**, and a local Cabal build
+under **vengines/QuickCheckVEngine/dist-newstyle**; if none is found it falls
+back to the Python generator below.
+
+Which binary that is depends on the flow:
+
+| Flow | QCVEngine used | After changing a template |
+|---|---|---|
+| Local tools (default) | **$CHERIOT_TOOLS/haskell/bin/qcvengine-gen**, put on **PATH** by **activate.sh** | Rebuild and reinstall it (below) |
+| **--docker** | The image's binary, built by the **hs-builder** stage of the **Dockerfile** from the host tree | **docker compose build testrig** |
+
+**The binary on PATH wins over a fresh dist-newstyle build**, so rebuilding in
+the source tree alone does not change what the local flow runs. An outdated
+binary rejects new labels as an unknown template. To rebuild and install
+locally (a GHC build is heavy: on the farm, run it with **submit -i -m 8**, and
+keep the build directory on scratch):
 
 ```bash
-(cd vengines/QuickCheckVEngine && cabal v2-build exe:QCVEngine)
+source "${CHERIOT_TOOLS:-$HOME/riscdev/cheriot_tools}/activate.sh"
+build_dir="$(mktemp -d "/home/scratch/fortress/$USER/qcv_build_XXXXXXXX")"
+cd vengines/QuickCheckVEngine
+cabal v2-build --builddir="$build_dir" exe:QCVEngine
+install -m 755 "$(cabal list-bin --builddir="$build_dir" QCVEngine)" \
+    "$CHERIOT_TOOLS/haskell/bin/qcvengine-gen"
 ```
 
-Templates live in `vengines/QuickCheckVEngine/src/QuickCheckVEngine/Templates/`;
-pick one with `--template LABEL`. A few useful labels:
+To try a new binary without replacing the installed one, put a directory
+containing a **qcvengine-gen** link to it at the front of **PATH** after
+sourcing **activate.sh**.
 
-- `caprandom` (default) — `randomCHERITest` in `Templates/GenCHERI.hs`.
-  Mixes `legalLoad`/`legalStore`/`legalCapLoad`/`legalCapStore`, the
-  full `rv32_xcheri` set (inspection / arithmetic / misc / mem),
-  `cspecialrw`, `csrr`, `cspecialRWChain`, `makeShortCap`, `clearASR`,
-  `boundPCC`, `cgettag`, `loadTags`. Right default for CHERIoT
-  testing because nearly every random instruction exercises a
-  capability path.
-- `caprvcrandom` — `caprandom` + a layer of RVC compressed
-  instructions (requires `_c` in the arch string).
-- `random` — pure RV32I, no CHERI mix. Useful for bisecting base-ISA
-  regressions.
-- `arith`, `mem`, `control`, `capinspect`, `caparith`, `capmisc`, …
-  — narrow-focus templates from `allTests`.
+#### Templates
 
-The full list is printed by `QCVEngine` when given an unknown label, or
-see `allTests` in `Main.hs`.
+Templates live in **vengines/QuickCheckVEngine/src/QuickCheckVEngine/Templates/**
+and are registered in **allTests** in **Main.hs**; pick one with **--test LABEL**
+(**--template** in **run_two_phase.sh**). A template is offered only when its
+architecture predicate matches: CHERIoT runs use **rv32ecZifencei_Xcheriot**,
+RV32 runs (**-rv32** / **--sail-mode rv32**) use **rv32imac**. The templates
+used for Kudu, with the counts of the Kudu coverage campaigns (reference
+commands in [test_list.txt](./test_list.txt)):
+
+| Label | Sail | Content | Cases x instructions |
+|---|---|---|---|
+| **caprandom** (default) | CHERIoT | **randomCHERITest** (GenCHERI.hs): legal loads/stores, cap loads/stores, the full Xcheri set, SCR/CSR accesses, bounded PCC | 100 x 1000 |
+| **caparith** | CHERIoT | Capability arithmetic (bounds, exponents, permissions, otypes) on seeded operands | 10 x 20000 |
+| **caprevoke** | CHERIoT | Capability loads with a randomised revocation-bitmap neighbourhood | 10 x 10000 |
+| **strrandom** | CHERIoT, **--phase1_no_sail** | Structured program: subroutines with stack frames, calls and returns (GenCHERIStruct.hs) | 10 x 3000, Phase 2 10000 |
+| **capauth** | CHERIoT | Loads/stores through capabilities with random tag, bounds, permissions, otype and address | 10 x 10000 |
+| **capjump** | CHERIoT | Capability jumps with varied permissions, bounds and sentry types | 30 x 10000 |
+| **ctxmix** | CHERIoT | Dense jump/LSU/CSR/SCR/mul-div/SYS/illegal windows for the pipeline-context crosses | 30 x 10000 |
+| **rv32mem** | RV32 | RV32IM/A arithmetic and memory with a test-wide base register | 10 x 10000 |
+| **rv32ctxmix** | RV32 | RV32IMAC counterpart of ctxmix, with AMOs and jump pairs (RandomTest.hs) | 10-20 x 10000 |
+| **random** | RV32 | Generic random template | 30 x 1000 |
+| **compressed** | RV32 | RVC instructions | 30 x 1000 |
+
+**random** and **compressed** use unconstrained addresses: stores can wrap
+into the program or land near 0xffffffff, where the RV32 Sail ELF dump fails.
+Phase 1 tolerates per-case failures, so keep these at about 1000 instructions
+(roughly three quarters of the cases survive). **rv32mem** and **rv32ctxmix**
+need M, A and no CHERI, so they exist only for RV32; the CHERIoT Sail model
+has no A extension, so CHERIoT templates emit no AMOs.
+
+Other registered labels, such as **caprvcrandom** (caprandom plus RVC),
+**arith**, **mem**, **control**, **csr**, **capinspect**, **capmisc** and
+**capcontrol**, are narrower upstream templates. The full list is in
+**allTests**; QCVEngine prints it for an unknown label.
 
 ### Python fallback generator
 
@@ -505,7 +548,8 @@ docker compose run --rm testrig python3 utils/scripts/batch_generate_instruction
 |       +-- sim/verilator/              # default RTL build/run directory
 |       +-- sim/run_dii/                # VCS compiler links, builds, results and coverage
 +-- vengines/QuickCheckVEngine/         # authoritative Haskell instruction generator
-+-- SIMULATION_FLOW.md                 # detailed phase/file-format description
++-- test_list.txt                      # reference run_sim.sh invocation per template
++-- SIMULATION_FLOW.md                 # detailed phase/backend/file-format description
 +-- BUILD_SAIL_MACOS.md                 # native-build instructions for macOS
 +-- README.orig.md                     # upstream TestRIG README
 ```

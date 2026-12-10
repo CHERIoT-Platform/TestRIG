@@ -2,8 +2,10 @@
 
 This document describes the checked-out scripts starting at
 [`run_sim.sh`](./run_sim.sh), including normal Phase 1, `--phase1_no_sail`,
-and the local Verilator / remote VCS backends. It is a source-level description,
-not a record of a successful simulation run.
+local-tools and Docker generation/Sail, and the local Verilator, local VCS and
+remote VCS RTL backends. It is a source-level description, not a record of a
+successful simulation run. Command examples and option summaries are in
+[README.md](./README.md).
 
 All paths below are relative to the TestRIG repository root unless explicitly
 identified as container or remote paths. For brevity:
@@ -17,43 +19,52 @@ identified as container or remote paths. For brevity:
 ```text
 run_sim.sh
   |
-  +-- Local backend: build Kudu once with sim/verilator/vericomp -dii
-  |   Remote backend: skip the local build
+  +-- --vcs outside an LSF/NC job: re-exec itself under `submit -i`
+  +-- Local tools (default): source ${CHERIOT_TOOLS:-~/riscdev/cheriot_tools}/activate.sh
+  |   --docker: skip activation; generation/Sail run in the container
+  |
+  +-- Verilator backend (default): build Kudu once with sim/verilator/vericomp -dii
+  |   --vcs backend: run_cheriot_kudu_rvfi.py --vcs --compile-only [--cov]
+  |                  -> sim/run_dii/vcscomp -dii -nowave [-cov] -outdir=build_<id>
+  |   --remote_vcs backend: skip the local build
   |
   +-- Repeat N times: utils/scripts/run_cheriot_kudu_rvfi.py
         |
-        +-- docker compose run --rm testrig
+        +-- Local tools: bash ./run_two_phase.sh --clean on the host
+        |   OR --docker: docker compose run --rm testrig ./run_two_phase.sh --clean
         |     |
-        |     +-- run_two_phase.sh --clean
-        |           |
-        |           +-- Generate: QCVEngine (normally) / Python fallback
-        |           |     Output: OUT/traces/trace_NNN.hex.txt
-        |           |
-        |           +-- Normal Phase 1:
-        |           |     generate_elfs_from_traces.py -> Sail -f
-        |           |     Output: OUT/elfs/trace_NNN.elf (memory dump)
-        |           |
-        |           +-- OR --phase1_no_sail:
-        |           |     strrandom -> build_struct_elf.py
-        |           |     Output: OUT/elfs/trace_NNN.elf (structured program)
-        |           |
-        |           +-- Both modes: gen_addata.py
-        |           |     Update ELF with optional data/tag overlays
-        |           |
-        |           +-- Both modes: run_phase2_sail.py -> Sail ELF replay
-        |           |     Output: OUT/results/trace_NNN_sail.log
-        |           |             OUT/rvfi_bin_phase2/trace_NNN_phase2.rvfi.bin
-        |           |
-        |           +-- rvfi_to_text.py
-        |                 Output: OUT/results/trace_NNN_phase2.rvfi
-        |                         OUT/SUMMARY.txt (written by run_two_phase.sh)
+        |     +-- Generate: QCVEngine (normally) / Python fallback
+        |     |     Output: OUT/traces/trace_NNN.hex.txt
+        |     |
+        |     +-- Normal Phase 1:
+        |     |     generate_elfs_from_traces.py -> Sail -f
+        |     |     Output: OUT/elfs/trace_NNN.elf (memory dump)
+        |     |
+        |     +-- OR --phase1_no_sail:
+        |     |     strrandom -> build_struct_elf.py
+        |     |     Output: OUT/elfs/trace_NNN.elf (structured program)
+        |     |
+        |     +-- Both modes: gen_addata.py
+        |     |     Update ELF with optional data/tag overlays
+        |     |
+        |     +-- Both modes: run_phase2_sail.py -> Sail ELF replay
+        |     |     Output: OUT/results/trace_NNN_sail.log
+        |     |             OUT/rvfi_bin_phase2/trace_NNN_phase2.rvfi.bin
+        |     |
+        |     +-- rvfi_to_text.py
+        |           Output: OUT/results/trace_NNN_phase2.rvfi
+        |                   OUT/SUMMARY.txt (written by run_two_phase.sh)
         |
         +-- Host: elf2dii_batch.py (conflict check / ELF selection)
         |     Input: ELFs + Phase-2 Sail RVFI text
         |     Output: OUT/elfs/elfs_no_conflict.list
         |
-        +-- Local: obj_dir/Vtb_kudu_top loads each selected ELF
+        +-- Verilator: obj_dir/Vtb_kudu_top loads each selected ELF
         |     Output: KUDU/sim/verilator/results/trace_NNN.{rvfi,trace}
+        |
+        +-- OR local VCS: run_dii/build_<id>/simv loads each selected ELF
+        |     Output: KUDU/sim/run_dii/results/trace_NNN.{rvfi,trace}
+        |             [--cov] coverage appended to run_dii/cov_testrig.vdb or --cov-dir
         |
         +-- OR remote: tar + shared-directory copy + SSH
         |     -> run_dii_rvfi.py -> VCS simv -> results.tar.gz
@@ -74,15 +85,21 @@ run_sim.sh
 | Boundary | Tools / configuration | Inputs | Outputs / responsibility |
 |---|---|---|---|
 | Source setup, before running | [`scripts/setup_submodules.sh`](./scripts/setup_submodules.sh), Git | Existing checkout and submodules | Initializes missing submodules and selects/pulls the configured Sail branches. This can change source checkouts; `run_sim.sh` does not invoke it. |
-| Container build, before running | [`scripts/docker_build.sh`](./scripts/docker_build.sh), [`Dockerfile`](./Dockerfile), Docker Compose | Host source tree | The wrapper runs source setup, then `docker compose build`. The Dockerfile builds both Sail simulators with opam/Sail, ELFIO and C/C++, and QCVEngine with GHC/Cabal. Runtime includes Python, `pyelftools`, and LIEF. |
-| Host orchestration | Bash, Python 3, [`docker-compose.yml`](./docker-compose.yml) | CLI options, built image | Runs the Python wrapper and the `testrig` container. `run_sim.sh` does not build or synchronize the Docker image. |
-| Local RTL build | Verilator, Make, C/C++ compiler, `KUDU/sim/verilator/vericomp` | Kudu RTL/testbench, `kudu.verilator.f`, `swci_main.cpp`, `sim/tb/sparse_mem.cpp`, tracer sources | Builds `obj_dir/Vtb_kudu_top` and `obj_dir_rv32/Vtb_kudu_top`. `-dii` defines `DII_SIM`; the file list enables RVFI. |
-| Remote RTL execution | `tar`, `cp`, SSH, remote `zsh`, `load_module_vcs`, `submit`, VCS `simv`, `urg` | Archived ELFs, selection list, prebuilt remote simulator | Produces archived RVFI/execution logs and, by default, accumulates VCS coverage remotely. |
+| Local tools, default | `${CHERIOT_TOOLS:-~/riscdev/cheriot_tools}/activate.sh` | Tool installation, native Sail builds in the TestRIG tree | Puts Python (with `pyelftools`, LIEF), GHC/Cabal, the installed `qcvengine-gen`, Sail and Z3 on `PATH`. Both drivers source it automatically unless `--docker` is given. It does not build Sail models or QCVEngine; see README "Local tool and Sail setup". |
+| Container build, `--docker` only | [`scripts/docker_build.sh`](./scripts/docker_build.sh), [`Dockerfile`](./Dockerfile), Docker Compose | Host source tree | The wrapper runs source setup, then `docker compose build`. The Dockerfile builds both Sail simulators with opam/Sail, ELFIO and C/C++, and QCVEngine with GHC/Cabal. Runtime includes Python, `pyelftools`, and LIEF. |
+| Host orchestration | Bash, Python 3, [`docker-compose.yml`](./docker-compose.yml) for `--docker` | CLI options, local tools or built image | Runs the Python wrapper, then `run_two_phase.sh` on the host or in the `testrig` container. `run_sim.sh` does not build or synchronize the Docker image or the local tools. |
+| Local Verilator RTL build, default | Verilator, Make, C/C++ compiler, `KUDU/sim/verilator/vericomp` | Kudu RTL/testbench, `kudu.verilator.f`, `swci_main.cpp`, `sim/tb/sparse_mem.cpp`, tracer sources | Builds `obj_dir/Vtb_kudu_top` and `obj_dir_rv32/Vtb_kudu_top`. `-dii` defines `DII_SIM`; the file list enables RVFI. |
+| Local VCS RTL build and run, `--vcs` | VCS, `urg`-compatible coverage, `submit -i`, `KUDU/sim/run_dii/vcscomp` (link to `../run/vcscomp`) | Kudu RTL/testbench, `kudu.vcs.f`, `cm_hier.cfg`, `sim/fcov` for `--cov` | Builds `run_dii/build_<id>/simv` and `simv32`, records it in `run_dii/testrig_vcs_build.json`, runs `simv` per ELF and optionally accumulates coverage. |
+| Remote RTL execution, `--remote_vcs` | `tar`, `cp`, SSH, remote `zsh`, `load_module_vcs`, `submit`, VCS `simv`, `urg` | Archived ELFs, selection list, prebuilt remote simulator | Produces archived RVFI/execution logs and, by default, accumulates VCS coverage remotely. |
 
-The Compose service runs in `/testrig`. It bind-mounts host `two_phase_output`
-there, so container-generated artifacts are available to the host wrapper.
-It also bind-mounts `utils/scripts`, but **not `run_two_phase.sh` or the
-simulator executables**: those come from the built image.
+With `--docker`, the Compose service runs in `/testrig`. It bind-mounts host
+`two_phase_output` there, so container-generated artifacts are available to the
+host wrapper. It also bind-mounts `utils/scripts`, but **not `run_two_phase.sh`,
+QCVEngine or the Sail executables**: those come from the built image, so
+rebuild the image after changing them. Without `--docker`, the host
+`run_two_phase.sh`, the `qcvengine-gen` found on `PATH` (normally the copy
+installed in `CHERIOT_TOOLS`, not the source tree) and the native Sail
+executables below are used.
 
 The selected Sail executables are:
 
@@ -93,8 +110,12 @@ The selected Sail executables are:
 
 ## 1. Entry point, counts, and option propagation
 
-`run_sim.sh` validates arguments, builds the local Verilator models once unless
-`--remote_vcs` is supplied, then invokes the Python wrapper once per outer run.
+`run_sim.sh` validates arguments. With `--vcs` outside an LSF/NC job it
+re-executes itself under `submit -i`, so the build and every simulation run in
+one farm allocation. Unless `--docker` is given it sources the local tool
+activation script. It then builds the RTL once (Verilator by default, VCS with
+`--vcs`, nothing with `--remote_vcs`) and invokes the Python wrapper once per
+outer run.
 
 | run_sim.sh option | Default | Propagation / effect |
 |---|---|---|
@@ -105,11 +126,18 @@ The selected Sail executables are:
 | `--test T` | `caprandom` | Python wrapper -> shell `--test T` -> QCVEngine `--output-template T`. The Python fallback does not implement template selection. |
 | `--phase1_no_sail` | Off | Selects `build_struct_elf.py`; defaults T to `strrandom` and rejects another explicit test name. |
 | `-rv32` | Off | Python `--sail-mode rv32` -> shell `--sail-model rv32`; selects standard RV32 Sail and runtime RTL `+PMODE=0`. Incompatible with `--phase1_no_sail`. |
-| `--remote_vcs USER@HOST` | Off | Selects remote VCS instead of local Verilator. Does not bypass container generation or Phase-2 Sail. |
+| `--remote_vcs USER@HOST` | Off | Selects remote VCS instead of local Verilator. Does not bypass local/containerized generation or Phase-2 Sail. Mutually exclusive with `--vcs`. |
+| `--docker` | Off | Python `--docker`: run `run_two_phase.sh` in the `testrig` container instead of with the local tools. Does not affect the RTL backend. |
+| `--vcs` | Off | Build with `vcscomp -dii -nowave` into `run_dii/build_<id>` and run `simv` per ELF instead of Verilator. |
+| `--cov` | Off | Requires `--vcs`. Adds `-cov` to the build and `-cm line+cond+tgl+fsm+branch+assert -cm_dir DB` to every simulation. |
+| `--cov-dir DIR` | `run_dii/cov_testrig.vdb` | Requires `--cov`. Coverage database; relative paths resolve from `sim/run_dii`, `.vdb` is appended when missing. |
 
-For RV32, explicitly choose an RV32-compatible test such as `--test rv32mem`
-or `--test random`: `run_sim.sh -rv32` alone still forwards its `caprandom`
-default, rather than adopting the shell driver's RV32 default.
+For RV32, explicitly choose an RV32-compatible test such as `--test rv32mem`,
+`rv32ctxmix`, `random` or `compressed`: `run_sim.sh -rv32` alone still
+forwards its `caprandom` default, rather than adopting the shell driver's RV32
+default (`random`). The Python wrapper forwards no template when `--test` is
+omitted, so it does get the shell default. The templates are listed in
+README "Templates".
 
 Each normal wrapper invocation passes `--clean` to `run_two_phase.sh`.
 Consequently, the shared `OUT` contents and local simulation result directory
@@ -123,7 +151,11 @@ The outer summary is not an archive of every run.
 If none is found, it runs
 [`batch_generate_instructions.py`](./utils/scripts/batch_generate_instructions.py).
 
-The usual container path uses the QCVEngine executable built into the image.
+With the local tools, `qcvengine-gen` on `PATH` is the binary installed in
+`$CHERIOT_TOOLS/haskell/bin`, which takes precedence over a Cabal build in the
+source tree; with `--docker` it is the binary built into the image. Either one
+must be rebuilt after a template change (README "What's in the generated
+streams"); an outdated binary stops with `Unknown template label`.
 Its file-output implementation is in
 [`Main.hs`](./vengines/QuickCheckVEngine/src/QuickCheckVEngine/Main.hs).
 It consumes the architecture, template, count, and generation size, and writes
@@ -262,7 +294,8 @@ downstream ELF selection requires the corresponding Sail RVFI text.
 
 ## 6. Select conflict-free ELFs on the host
 
-After the container exits, the Python wrapper invokes
+After `run_two_phase.sh` returns (on the host or in the container), the Python
+wrapper invokes
 [`elf2dii_batch.py`](./utils/scripts/elf2dii_batch.py) with **no options**.
 
 | Input / output | Default location | Meaning |
@@ -323,6 +356,43 @@ logs before each test.
 The local wrapper always launches `obj_dir/Vtb_kudu_top`, including RV32 mode.
 Although `vericomp` also builds `obj_dir_rv32`, this entry flow selects RV32
 compatibility using `+PMODE=0`, not by choosing that second executable.
+
+### Local VCS backend
+
+With `--vcs`, both drivers submit themselves through `submit -i` when not
+already inside an LSF/NC job. `run_sim.sh` first runs the Python wrapper with
+`--vcs --compile-only [--cov]`, which calls `compile_vcs()`:
+
+```text
+cd KUDU/sim/run_dii
+./vcscomp -dii -nowave [-cov] -outdir=build_<uuid>
+```
+
+`vcscomp`, `kudu.vcs.f` and `cm_hier.cfg` in `run_dii` are links into
+`../run`. The build directory, a SHA-256 signature of the RTL, testbench,
+coverage model and compiler inputs, and the coverage flag are written to
+`run_dii/testrig_vcs_build.json`. Each later wrapper invocation rejects the
+build if the signature no longer matches (rebuild after any RTL or fcov edit),
+or if `--cov` is requested on a build without coverage.
+
+`run_simulations()` then runs `build_<uuid>/simv` once per accepted ELF in
+`KUDU/sim/run_dii`, with the same `+TEST`, `+BINDIR`, `+RVFI_MAX` and WMAX
+plusargs as the Verilator backend, plus `+vcs+lic+wait` and, for RV32,
+`+PMODE=0`. RV32 mode therefore also uses the CHERIoT-capable `simv`; the
+`simv32` built alongside it is not used by this flow, so RV32 and CHERIoT runs
+can share one coverage database. A failing simulation does not stop the
+batch; the wrapper reports every failed test after the loop.
+
+With `--cov`, `vcs_coverage()` takes an exclusive lock on `<DB>.lock`. On first
+use it copies the build's `simv.vdb` design data (without test data) to the
+database and stores the build signature in `<DB>/testrig_build.sha256`; a
+database from a different build is rejected, never replaced. Every simulation
+adds `-cm line+cond+tgl+fsm+branch+assert -cm_dir <DB>
+-cm_name testrig_<uuid>__trace_NNN`, so each test keeps its own record and
+later invocations accumulate. Reports are produced separately with `urg`.
+
+Results are moved to `KUDU/sim/run_dii/results/trace_NNN.{rvfi,trace}`;
+`results/` is cleared at the start of each wrapper invocation.
 
 ### Remote VCS backend
 
@@ -391,7 +461,8 @@ that final line. It stops immediately on failure; otherwise it counts full and
 conditional passes and prints an outer-run summary.
 
 The summary's "Verilog simulation cases" counter matches printed local
-`Vtb_kudu_top +TEST=` commands; it does not count remote VCS test cases.
+`Vtb_kudu_top +TEST=` and `simv +TEST=` commands, so it counts Verilator and
+local VCS cases; it does not count remote VCS test cases.
 `OUT/SUMMARY.txt` describes generation/Sail artifacts only, not the Kudu
 comparison verdict. That verdict is printed, not written to a dedicated report
 file by this flow.
@@ -421,12 +492,16 @@ riscv-implementations/cheriot-kudu/sim/
       trace_001.rvfi             local Kudu RVFI to compare
       trace_001.trace            local Kudu execution trace
   run_dii/
+    vcscomp, kudu.vcs.f, cm_hier.cfg  links to ../run (local VCS compile inputs)
+    build_<uuid>/simv            local VCS executable (--vcs), plus simv32, simv.vdb
+    testrig_vcs_build.json       current local VCS build, signature, coverage flag
+    cov_testrig.vdb/             default cumulative coverage (--cov), or --cov-dir
     bin/                         remote-input directory or link to current ELFs
-    bin.tar.gz                   packaged VCS inputs
+    bin.tar.gz                   packaged remote VCS inputs
     results.tar.gz               returned remote VCS outputs
     results/
-      trace_001.rvfi             remote Kudu RVFI to compare
-      trace_001.trace            remote Kudu execution trace
+      trace_001.rvfi             local or remote VCS Kudu RVFI to compare
+      trace_001.trace            local or remote VCS Kudu execution trace
 ```
 
 No `.dii`, `.addata`, or call-tree `.dot` file is a newly generated default
